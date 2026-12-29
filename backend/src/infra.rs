@@ -4,13 +4,51 @@ use aws_config::meta::region::RegionProviderChain;
 use aws_sdk_ec2::Client as Ec2Client;
 use aws_sdk_ecs::Client as EcsClient;
 use aws_sdk_route53::Client as Route53Client;
-use aws_sdk_route53::types::{Change, ChangeAction, ResourceRecord, ResourceRecordSet, RrType};
+use aws_sdk_route53::types::{
+    Change, ChangeAction, ChangeBatch, ResourceRecord, ResourceRecordSet, RrType,
+};
 use log::{info, warn};
 use serde_json::Value;
 use std::env;
 use std::error::Error;
 use tokio_retry::Retry;
 use tokio_retry::strategy::{ExponentialBackoff, jitter};
+
+/// Where the DNS record points while no server is running. This address is
+/// reserved for documentation (RFC 5737), so nobody can ever be given it.
+/// Leaving the task's old IP there would send our traffic to whichever AWS
+/// customer gets that IP next. Deleting the record would be worse for us:
+/// resolvers can remember "no such name" for 15 minutes, which would hold up
+/// the next game.
+const PARKED_IP: &str = "192.0.2.1";
+
+/// DNS TTL in seconds, short so a new server is picked up quickly.
+const DNS_TTL: i64 = 60;
+
+fn a_record(name: &str, ip: &str) -> Result<ResourceRecordSet> {
+    Ok(ResourceRecordSet::builder()
+        .name(name)
+        .r#type(RrType::A)
+        .ttl(DNS_TTL)
+        .resource_records(ResourceRecord::builder().value(ip).build()?)
+        .build()?)
+}
+
+/// Swaps `ip` for the parked address. Route 53 applies the pair together or not
+/// at all, and the delete only matches if the record still holds `ip`, so a
+/// server that's stopping can't undo the registration of a newer one.
+fn park_changes(name: &str, ip: &str) -> Result<ChangeBatch> {
+    let change = |action, ip| -> Result<Change> {
+        Ok(Change::builder()
+            .action(action)
+            .resource_record_set(a_record(name, ip)?)
+            .build()?)
+    };
+    Ok(ChangeBatch::builder()
+        .changes(change(ChangeAction::Delete, ip)?)
+        .changes(change(ChangeAction::Create, PARKED_IP)?)
+        .build()?)
+}
 
 pub fn is_local() -> bool {
     if env::var("ECS_CONTAINER_METADATA_URI_V4").is_ok() {
@@ -130,23 +168,12 @@ impl ServiceDiscovery {
     }
     /// Update Route53 DNS record with the current public IP
     pub async fn update_dns_record(&self, ip_address: &str) -> Result<(), Box<dyn Error>> {
-        let resource_record = ResourceRecord::builder().value(ip_address).build()?;
-
-        let resource_record_set = ResourceRecordSet::builder()
-            .name(&self.dns_name)
-            .r#type(RrType::A)
-            .ttl(60) // 60 second TTL for quick updates
-            .resource_records(resource_record)
-            .build()?;
-
         let change = Change::builder()
             .action(ChangeAction::Upsert)
-            .resource_record_set(resource_record_set)
+            .resource_record_set(a_record(&self.dns_name, ip_address)?)
             .build()?;
 
-        let change_batch = aws_sdk_route53::types::ChangeBatch::builder()
-            .changes(change)
-            .build()?;
+        let change_batch = ChangeBatch::builder().changes(change).build()?;
 
         let _change_response = self
             .route53_client
@@ -161,8 +188,8 @@ impl ServiceDiscovery {
         Ok(())
     }
 
-    /// Register this service on startup
-    pub async fn register(&self) -> Result<(), Box<dyn Error>> {
+    /// Register this service on startup. Returns the IP it registered.
+    pub async fn register(&self) -> Result<String, Box<dyn Error>> {
         info!("Discovering public IP address...");
         let public_ip = self.get_public_ip().await?;
         info!("Found public IP: {public_ip}");
@@ -171,6 +198,18 @@ impl ServiceDiscovery {
         self.update_dns_record(&public_ip).await?;
         info!("Service registered at {}", self.dns_name);
 
+        Ok(public_ip)
+    }
+
+    /// Stop pointing DNS at this task's IP, which AWS will give to someone else.
+    pub async fn deregister(&self, public_ip: &str) -> Result<(), Box<dyn Error>> {
+        self.route53_client
+            .change_resource_record_sets()
+            .hosted_zone_id(&self.hosted_zone_id)
+            .change_batch(park_changes(&self.dns_name, public_ip)?)
+            .send()
+            .await?;
+        info!("DNS record parked.");
         Ok(())
     }
 }
@@ -199,4 +238,31 @@ pub async fn shutdown_server() -> Result<()> {
         .await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parking_replaces_only_this_servers_own_ip() {
+        let batch = park_changes("ws-origin.example.com.", "198.51.100.7").unwrap();
+        let changes: Vec<_> = batch
+            .changes()
+            .iter()
+            .map(|c| {
+                let set = c.resource_record_set().unwrap();
+                // A delete has to match the live record exactly, TTL included.
+                assert_eq!(set.ttl(), Some(DNS_TTL));
+                (c.action().clone(), set.resource_records()[0].value())
+            })
+            .collect();
+        assert_eq!(
+            changes,
+            [
+                (ChangeAction::Delete, "198.51.100.7"),
+                (ChangeAction::Create, PARKED_IP),
+            ]
+        );
+    }
 }

@@ -57,16 +57,43 @@ export class ServerStack extends cdk.Stack {
     // Grant S3 read/write access for game state persistence
     gameStatesBucket.grantReadWrite(this.taskRole);
 
+    // This task faces the internet, so it can only touch its own service and
+    // its own DNS record, not the rest of jarbla.com.
     this.taskRole.addToPolicy(
       new iam.PolicyStatement({
-        actions: [
-          "ecs:DescribeTasks",
-          "ec2:DescribeNetworkInterfaces",
-          "route53:ChangeResourceRecordSets",
-          "route53:ListResourceRecordSets",
-          "ecs:UpdateService",
-        ],
+        // Doesn't support resource-level permissions.
+        actions: ["ec2:DescribeNetworkInterfaces"],
         resources: ["*"],
+      })
+    );
+    this.taskRole.addToPolicy(
+      new iam.PolicyStatement({
+        actions: ["ecs:DescribeTasks"],
+        resources: [
+          `arn:aws:ecs:${this.region}:${this.account}:task/${ECS_CLUSTER_NAME}/*`,
+        ],
+      })
+    );
+    this.taskRole.addToPolicy(
+      new iam.PolicyStatement({
+        actions: ["ecs:UpdateService"],
+        resources: [
+          `arn:aws:ecs:${this.region}:${this.account}:service/${ECS_CLUSTER_NAME}/${ECS_SERVICE_NAME}`,
+        ],
+      })
+    );
+    this.taskRole.addToPolicy(
+      new iam.PolicyStatement({
+        actions: ["route53:ChangeResourceRecordSets"],
+        resources: [`arn:aws:route53:::hostedzone/${hostedZoneId}`],
+        conditions: {
+          "ForAllValues:StringEquals": {
+            "route53:ChangeResourceRecordSetsNormalizedRecordNames": [
+              "ws-origin.trivia.jarbla.com",
+            ],
+            "route53:ChangeResourceRecordSetsRecordTypes": ["A"],
+          },
+        },
       })
     );
 

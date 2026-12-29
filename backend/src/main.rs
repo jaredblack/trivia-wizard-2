@@ -2,7 +2,11 @@ use std::time::Duration;
 
 use axum::{Router, routing::get};
 use log::*;
-use tokio::{net::TcpListener, sync::mpsc};
+use tokio::{
+    net::TcpListener,
+    signal::unix::{SignalKind, signal},
+    sync::mpsc,
+};
 use tokio_tungstenite::tungstenite::Result;
 use tower_http::cors::{Any, CorsLayer};
 
@@ -28,8 +32,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     env_logger::init();
     info!("Starting Trivia Wizard 2 backend");
 
-    if infra::is_local() {
-        info!("Running locally, skipping AWS service setup...")
+    // ECS sends SIGTERM when it stops the task. Listen from the start, so a stop
+    // during startup still gets the DNS cleanup below.
+    let mut sigterm = signal(SignalKind::terminate())?;
+
+    let registration = if infra::is_local() {
+        info!("Running locally, skipping AWS service setup...");
+        None
     } else {
         info!("Running in ECS Fargate. Setting up service discovery...");
         let hosted_zone_id =
@@ -41,8 +50,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .await?;
 
-        service_discovery.register().await?;
-    }
+        let public_ip = service_discovery.register().await?;
+        Some((service_discovery, public_ip))
+    };
 
     let (shutdown_tx, mut shutdown_rx) = mpsc::channel(1);
 
@@ -77,7 +87,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
         _ = shutdown_rx.recv() => {
             info!("Shutting down...");
+        },
+        _ = sigterm.recv() => {
+            info!("Asked to stop by ECS, shutting down...");
         }
+    }
+
+    if let Some((service_discovery, public_ip)) = registration
+        && let Err(e) = service_discovery.deregister(&public_ip).await
+    {
+        // Expected if a newer server has already taken over the record.
+        warn!("Couldn't park the DNS record: {e:?}");
     }
 
     Ok(())
